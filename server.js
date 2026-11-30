@@ -1,6 +1,7 @@
 import express from 'express';
 import { randomUUID } from 'node:crypto';
-import makeWASocketImport, { DisconnectReason, useMultiFileAuthState } from '@whiskeysockets/baileys';
+import fs from 'node:fs';
+import makeWASocketImport, { DisconnectReason, useMultiFileAuthState, fetchLatestBaileysVersion } from '@whiskeysockets/baileys';
 import { Boom } from '@hapi/boom';
 import pino from 'pino';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
@@ -38,6 +39,7 @@ app.use(express.json({ limit: '25mb' }));
 let sock;
 let qrCodeText = '';
 let isConnected = false;
+let lastErrorMsg = '';
 const messageHistory = []; // מאגר מוגדל של עד 200 הודעות
 const groupNameCache = new Map();
 
@@ -141,27 +143,40 @@ function extractMessageContent(message) {
 }
 
 async function connectToWhatsApp() {
-  const { state, saveCreds } = await useMultiFileAuthState('auth_info_baileys');
+  try {
+    const { state, saveCreds } = await useMultiFileAuthState('auth_info_baileys');
+    const { version } = await fetchLatestBaileysVersion();
 
-  sock = makeWASocket({
-    logger: pino({ level: 'silent' }),
-    printQRInTerminal: false,
-    auth: state,
-  });
+    sock = makeWASocket({
+      version,
+      logger: pino({ level: 'warn' }),
+      printQRInTerminal: false,
+      auth: state,
+      browser: ['Ubuntu', 'Chrome', '20.0.04'],
+    });
 
-  sock.ev.on('connection.update', (update) => {
-    const { connection, lastDisconnect, qr } = update;
-    if (qr) qrCodeText = qr;
-    if (connection === 'close') {
-      const shouldReconnect = (lastDisconnect?.error instanceof Boom)?.output?.statusCode !== DisconnectReason.loggedOut;
-      isConnected = false;
-      if (shouldReconnect) connectToWhatsApp();
-    } else if (connection === 'open') {
-      isConnected = true;
-      qrCodeText = '';
-      console.log('WhatsApp Connected Successfully!');
-    }
-  });
+    sock.ev.on('connection.update', (update) => {
+      const { connection, lastDisconnect, qr } = update;
+      if (qr) {
+        qrCodeText = qr;
+        lastErrorMsg = '';
+      }
+      if (connection === 'close') {
+        const statusCode = lastDisconnect?.error?.output?.statusCode;
+        lastErrorMsg = lastDisconnect?.error?.message || `Disconnected (code: ${statusCode || 'unknown'})`;
+        isConnected = false;
+        qrCodeText = '';
+        if (statusCode === DisconnectReason.loggedOut) {
+          fs.rmSync('auth_info_baileys', { recursive: true, force: true });
+        }
+        setTimeout(() => connectToWhatsApp(), 3000);
+      } else if (connection === 'open') {
+        isConnected = true;
+        qrCodeText = '';
+        lastErrorMsg = '';
+        console.log('WhatsApp Connected Successfully!');
+      }
+    });
 
   sock.ev.on('creds.update', saveCreds);
 
@@ -195,23 +210,35 @@ async function connectToWhatsApp() {
       }
     }
   });
+  } catch (err) {
+    lastErrorMsg = err?.message || String(err);
+    console.error('WhatsApp connect error:', err);
+    setTimeout(() => connectToWhatsApp(), 5000);
+  }
 }
 
 connectToWhatsApp();
 
 app.get('/qr', (req, res) => {
   if (isConnected) {
-    res.send('<h1 style="color:green;text-align:center;">וואטסאפ מחובר בהצלחה! 🎉</h1>');
+    res.send('<h1 style="color:green;text-align:center;font-family:sans-serif;">וואטסאפ מחובר בהצלחה! 🎉</h1>');
   } else if (qrCodeText) {
     const qrUrl = `https://api.qrserver.com/v1/create-qr-code/?size=350x350&data=${encodeURIComponent(qrCodeText)}`;
     res.send(`
-      <div style="text-align:center;padding:30px;font-family:sans-serif;">
+      <html><head><meta http-equiv="refresh" content="15"></head>
+      <body style="text-align:center;padding:30px;font-family:sans-serif;">
         <h2>סרוק את הקוד עם וואטסאפ</h2>
         <img src="${qrUrl}" style="border:4px solid #25D366;border-radius:10px;padding:10px;" />
-      </div>
+      </body></html>
     `);
   } else {
-    res.send('<h2 style="text-align:center;">טוען...</h2>');
+    res.send(`
+      <html><head><meta http-equiv="refresh" content="3"></head>
+      <body style="text-align:center;padding:30px;font-family:sans-serif;">
+        <h2>טוען...</h2>
+        ${lastErrorMsg ? `<p style="color:#b00;direction:ltr;">${lastErrorMsg}</p>` : ''}
+      </body></html>
+    `);
   }
 });
 

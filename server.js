@@ -9,6 +9,14 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import { SSEServerTransport } from '@modelcontextprotocol/sdk/server/sse.js';
 import { isInitializeRequest, CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 
+// הגנה מקריסות רקע של Baileys
+process.on('uncaughtException', (err) => {
+  console.error('Caught exception (ignoring sync errors):', err?.message || err);
+});
+process.on('unhandledRejection', (reason) => {
+  console.error('Unhandled Rejection:', reason);
+});
+
 const makeWASocket = typeof makeWASocketImport === 'function' ? makeWASocketImport : (makeWASocketImport.default || makeWASocketImport);
 
 const app = express();
@@ -43,6 +51,8 @@ let lastErrorMsg = '';
 const messageHistory = []; // מאגר מוגדל של עד 200 הודעות
 const groupNameCache = new Map();
 
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
 // המרת מספר טלפון ישראלי/בינלאומי ל-JID תקין של וואטסאפ (תומך גם במזהי קבוצה @g.us)
 function formatToJid(phone) {
   const trimmed = String(phone || '').trim();
@@ -68,6 +78,41 @@ function normalizeMediaUrl(rawUrl) {
     return `https://drive.google.com/uc?export=download&id=${openMatch[1]}`;
   }
   return trimmed;
+}
+
+// בניית payload למדיה
+function buildMediaPayload({ mediaType, url, base64, caption, mimetype, fileName }) {
+  let mediaSource;
+  if (url) {
+    mediaSource = { url: normalizeMediaUrl(url) };
+  } else {
+    const cleanBase64 = String(base64).replace(/^data:[^;]+;base64,/, '').trim();
+    mediaSource = Buffer.from(cleanBase64, 'base64');
+  }
+
+  if (mediaType === 'image') {
+    return {
+      image: mediaSource,
+      ...(caption ? { caption } : {}),
+      ...(mimetype ? { mimetype } : {}),
+    };
+  }
+  if (mediaType === 'video') {
+    return {
+      video: mediaSource,
+      ...(caption ? { caption } : {}),
+      ...(mimetype ? { mimetype } : {}),
+    };
+  }
+  if (mediaType === 'document') {
+    return {
+      document: mediaSource,
+      fileName: fileName || 'file',
+      mimetype: mimetype || 'application/octet-stream',
+      ...(caption ? { caption } : {}),
+    };
+  }
+  throw new Error(`סוג מדיה לא נתמך: ${mediaType}. יש לבחור image, video או document.`);
 }
 
 // זיהוי יעד שליחה: מספר טלפון, מזהה JID, או שם קבוצה
@@ -178,38 +223,38 @@ async function connectToWhatsApp() {
       }
     });
 
-  sock.ev.on('creds.update', saveCreds);
+    sock.ev.on('creds.update', saveCreds);
 
-  sock.ev.on('messages.upsert', async (m) => {
-    const msg = m.messages[0];
-    if (m.type === 'notify' && msg.message) {
-      const sender = msg.key.remoteJid;
-      const isGroup = sender.endsWith('@g.us');
-      const isFromMe = msg.key.fromMe;
-      let chatDisplayName = isFromMe ? '[אני]' : (msg.pushName || 'לקוח');
+    sock.ev.on('messages.upsert', async (m) => {
+      const msg = m.messages[0];
+      if (m.type === 'notify' && msg.message) {
+        const sender = msg.key.remoteJid;
+        const isGroup = sender.endsWith('@g.us');
+        const isFromMe = msg.key.fromMe;
+        let chatDisplayName = isFromMe ? '[אני]' : (msg.pushName || 'לקוח');
 
-      // סינון קבוצות בקריאה ושמירה בלבד
-      if (isGroup) {
-        const groupTitle = await getGroupName(sender);
-        const isAllowed = ALLOWED_GROUPS.some(allowed => groupTitle.includes(allowed));
-        if (!isAllowed) return; // התעלמות מקבוצות שלא ברשימה המאושרת
-        chatDisplayName = `[קבוצה: ${groupTitle}] ${chatDisplayName}`;
+        // סינון קבוצות בקריאה ושמירה בלבד
+        if (isGroup) {
+          const groupTitle = await getGroupName(sender);
+          const isAllowed = ALLOWED_GROUPS.some(allowed => groupTitle.includes(allowed));
+          if (!isAllowed) return; // התעלמות מקבוצות שלא ברשימה המאושרת
+          chatDisplayName = `[קבוצה: ${groupTitle}] ${chatDisplayName}`;
+        }
+
+        const content = extractMessageContent(msg.message);
+
+        if (content) {
+          messageHistory.push({
+            from: sender,
+            name: chatDisplayName,
+            isFromMe,
+            text: content,
+            time: new Date().toISOString(),
+          });
+          if (messageHistory.length > 200) messageHistory.shift();
+        }
       }
-
-      const content = extractMessageContent(msg.message);
-
-      if (content) {
-        messageHistory.push({
-          from: sender,
-          name: chatDisplayName,
-          isFromMe,
-          text: content,
-          time: new Date().toISOString(),
-        });
-        if (messageHistory.length > 200) messageHistory.shift();
-      }
-    }
-  });
+    });
   } catch (err) {
     lastErrorMsg = err?.message || String(err);
     console.error('WhatsApp connect error:', err);
@@ -245,7 +290,7 @@ app.get('/qr', (req, res) => {
 // שרת MCP מורחב עבור Gemini Spark
 function createMcpServer() {
   const server = new Server(
-    { name: 'whatsapp-mcp', version: '2.2.0' },
+    { name: 'whatsapp-mcp', version: '2.3.0' },
     { capabilities: { tools: {} } }
   );
 
@@ -311,6 +356,34 @@ function createMcpServer() {
             fileName: { type: 'string', description: 'שם הקובץ לשליחה, רלוונטי בעיקר למסמכים (אופציונלי)' },
           },
           required: ['recipient', 'mediaType'],
+        },
+      },
+      {
+        name: 'send_bulk_whatsapp',
+        description: 'שליחה מרוכזת באישור אחד לרשימת נמענים (הודעת טקסט ו/או תמונה/מדיה עם כיתוב אישי לכל נמען) כולל השהיה אוטומטית למניעת ספאם.',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            items: {
+              type: 'array',
+              description: 'רשימת הנמענים והתוכן לשליחה',
+              items: {
+                type: 'object',
+                properties: {
+                  recipient: { type: 'string', description: 'מספר טלפון, שם קבוצה או JID' },
+                  message: { type: 'string', description: 'הודעת טקסט ראשונה לשליחה לפני המדיה (אופציונלי)' },
+                  mediaType: { type: 'string', enum: ['image', 'video', 'document'], description: 'סוג המדיה (אופציונלי)' },
+                  url: { type: 'string', description: 'קישור למדיה, כולל Google Drive (אופציונלי)' },
+                  caption: { type: 'string', description: 'כיתוב מתחת למדיה, למשל קישור וואטסאפ אישי (אופציונלי)' },
+                  mimetype: { type: 'string', description: 'סוג MIME (אופציונלי)' },
+                  fileName: { type: 'string', description: 'שם קובץ למסמכים (אופציונלי)' },
+                },
+                required: ['recipient'],
+              },
+            },
+            delayMs: { type: 'number', description: 'השהיה במילישניות בין נמען לנמען (ברירת מחדל 5000)' },
+          },
+          required: ['items'],
         },
       },
     ],
@@ -402,42 +475,70 @@ function createMcpServer() {
       }
 
       const target = await resolveRecipient(recipient);
-
-      let mediaSource;
-      if (url) {
-        mediaSource = { url: normalizeMediaUrl(url) };
-      } else {
-        const cleanBase64 = String(base64).replace(/^data:[^;]+;base64,/, '').trim();
-        mediaSource = Buffer.from(cleanBase64, 'base64');
-      }
-
-      let messagePayload;
-      if (mediaType === 'image') {
-        messagePayload = {
-          image: mediaSource,
-          ...(caption ? { caption } : {}),
-          ...(mimetype ? { mimetype } : {}),
-        };
-      } else if (mediaType === 'video') {
-        messagePayload = {
-          video: mediaSource,
-          ...(caption ? { caption } : {}),
-          ...(mimetype ? { mimetype } : {}),
-        };
-      } else if (mediaType === 'document') {
-        messagePayload = {
-          document: mediaSource,
-          fileName: fileName || 'file',
-          mimetype: mimetype || 'application/octet-stream',
-          ...(caption ? { caption } : {}),
-        };
-      } else {
-        throw new Error(`סוג מדיה לא נתמך: ${mediaType}. יש לבחור image, video או document.`);
-      }
+      const messagePayload = buildMediaPayload({ mediaType, url, base64, caption, mimetype, fileName });
 
       await sock.sendMessage(target.jid, messagePayload);
       return {
         content: [{ type: 'text', text: `הקובץ (${mediaType}) נשלח בהצלחה אל ${target.label}!` }],
+      };
+    }
+
+    // 7. שליחה מרוכזת (Bulk) עם השהיות אוטומטיות
+    if (name === 'send_bulk_whatsapp') {
+      if (!sock || !isConnected) {
+        throw new Error('וואטסאפ אינו מחובר כרגע. אנא ודא חיבור בשרת.');
+      }
+
+      const items = Array.isArray(args?.items) ? args.items : [];
+      const delayMs = Number(args?.delayMs) > 0 ? Number(args.delayMs) : 5000;
+
+      if (items.length === 0) {
+        throw new Error('רשימת הנמענים ריקה.');
+      }
+
+      const runBulk = async () => {
+        const results = [];
+        for (let i = 0; i < items.length; i++) {
+          const item = items[i];
+          try {
+            const target = await resolveRecipient(item.recipient);
+            if (item.message) {
+              await sock.sendMessage(target.jid, { text: item.message });
+              if (item.mediaType && item.url) {
+                await sleep(1500);
+              }
+            }
+            if (item.mediaType && item.url) {
+              const payload = buildMediaPayload(item);
+              await sock.sendMessage(target.jid, payload);
+            }
+            results.push({ recipient: item.recipient, status: 'sent' });
+            console.log(`[BULK ${i + 1}/${items.length}] Sent to ${item.recipient}`);
+          } catch (err) {
+            results.push({ recipient: item.recipient, status: 'error', error: err?.message || String(err) });
+            console.error(`[BULK ${i + 1}/${items.length}] Error for ${item.recipient}:`, err?.message || err);
+          }
+          if (i < items.length - 1) {
+            await sleep(delayMs);
+          }
+        }
+        return results;
+      };
+
+      // ברשימות מעל 8 נמענים מריצים ברקע כדי למנוע Timeout של חיבור ה-HTTP
+      if (items.length > 8) {
+        runBulk().catch((err) => console.error('Bulk send background error:', err));
+        return {
+          content: [{
+            type: 'text',
+            text: `השליחה המרוכזת ל-${items.length} נמענים יצאה לדרך ברקע (השהיה של ${Math.round(delayMs / 1000)} שניות בין נמען לנמען).`,
+          }],
+        };
+      }
+
+      const results = await runBulk();
+      return {
+        content: [{ type: 'text', text: JSON.stringify(results) }],
       };
     }
 

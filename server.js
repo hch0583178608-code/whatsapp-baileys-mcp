@@ -1,7 +1,7 @@
 import express from 'express';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
-import makeWASocketImport, { DisconnectReason, useMultiFileAuthState, fetchLatestBaileysVersion } from '@whiskeysockets/baileys';
+import makeWASocketImport, { DisconnectReason, useMultiFileAuthState, fetchLatestBaileysVersion, fetchLatestWaWebVersion } from '@whiskeysockets/baileys';
 import { Boom } from '@hapi/boom';
 import pino from 'pino';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
@@ -190,8 +190,15 @@ function extractMessageContent(message) {
 async function connectToWhatsApp() {
   try {
     const { state, saveCreds } = await useMultiFileAuthState('auth_info_baileys');
+    let version;
+    for (const fetchIt of [fetchLatestWaWebVersion, fetchLatestBaileysVersion]) {
+      const r = await fetchIt();
+      if (r && r.isLatest) { version = r.version; break; }
+    }
+    console.log('WA version used:', version ? version.join('.') : 'bundled default');
 
     sock = makeWASocket({
+      ...(version ? { version } : {}),
       logger: pino({ level: 'warn' }),
       printQRInTerminal: false,
       auth: state,

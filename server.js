@@ -190,14 +190,11 @@ function extractMessageContent(message) {
 async function connectToWhatsApp() {
   try {
     const { state, saveCreds } = await useMultiFileAuthState('auth_info_baileys');
-    const { version } = await fetchLatestBaileysVersion();
 
     sock = makeWASocket({
-      version,
       logger: pino({ level: 'warn' }),
       printQRInTerminal: false,
       auth: state,
-      browser: ['Ubuntu', 'Chrome', '20.0.04'],
     });
 
     sock.ev.on('connection.update', (update) => {

@@ -208,7 +208,7 @@ async function connectToWhatsApp() {
       }
       if (connection === 'close') {
         const statusCode = lastDisconnect?.error?.output?.statusCode;
-        lastErrorMsg = lastDisconnect?.error?.message || `Disconnected (code: ${statusCode || 'unknown'})`;
+        lastErrorMsg = `${lastDisconnect?.error?.message || "Disconnected"} (code: ${statusCode || "unknown"}, ${JSON.stringify(lastDisconnect?.error?.data || {})})`; console.error("WA close:", lastErrorMsg);
         isConnected = false;
         qrCodeText = '';
         if (statusCode === DisconnectReason.loggedOut) {

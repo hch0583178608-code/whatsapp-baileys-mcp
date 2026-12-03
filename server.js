@@ -1,5 +1,5 @@
 import express from 'express';
-import { randomUUID } from 'node:crypto';
+import { randomUUID, timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs';
 import makeWASocketImport, { DisconnectReason, useMultiFileAuthState, fetchLatestBaileysVersion, fetchLatestWaWebVersion } from '@whiskeysockets/baileys';
 import { Boom } from '@hapi/boom';
@@ -43,6 +43,24 @@ app.use((req, res, next) => {
 });
 
 app.use(express.json({ limit: '25mb' }));
+
+// אימות טוקן על כל נקודות ה-MCP. הטוקן מוגדר כמשתנה סביבה MCP_TOKEN ב-Render בלבד (לא בקוד).
+const MCP_TOKEN = String(process.env.MCP_TOKEN || '').trim();
+function tokenMatches(candidate) {
+  const c = Buffer.from(String(candidate || ''));
+  const t = Buffer.from(MCP_TOKEN);
+  return t.length > 0 && c.length === t.length && timingSafeEqual(c, t);
+}
+function mcpAuth(req, res, next) {
+  if (!MCP_TOKEN) {
+    return res.status(503).json({ error: 'MCP_TOKEN is not configured on the server' });
+  }
+  const auth = String(req.headers['authorization'] || '');
+  const bearer = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+  const queryToken = String(req.query.token || '').trim();
+  if (tokenMatches(bearer) || tokenMatches(queryToken)) return next();
+  return res.status(401).json({ error: 'unauthorized' });
+}
 
 let sock;
 let qrCodeText = '';
@@ -606,17 +624,17 @@ async function handleMcpGet(req, res) {
   await server.connect(sseTransport);
 }
 
-app.post('/mcp', handleMcpPost);
-app.get('/mcp', handleMcpGet);
-app.post('/', handleMcpPost);
-app.get('/', (req, res) => {
+app.post('/mcp', mcpAuth, handleMcpPost);
+app.get('/mcp', mcpAuth, handleMcpGet);
+app.post('/', mcpAuth, handleMcpPost);
+app.get('/', mcpAuth, (req, res) => {
   if (req.headers.accept?.includes('text/event-stream')) {
     return handleMcpGet(req, res);
   }
   res.redirect('/qr');
 });
 
-app.post('/mcp/messages', async (req, res) => {
+app.post('/mcp/messages', mcpAuth, async (req, res) => {
   const sessionId = req.query.sessionId;
   const transport = sseTransports[sessionId];
   if (transport) {

@@ -1,7 +1,8 @@
 import express from 'express';
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs';
-import makeWASocketImport, { DisconnectReason, useMultiFileAuthState, fetchLatestBaileysVersion, fetchLatestWaWebVersion } from '@whiskeysockets/baileys';
+import makeWASocketImport, { DisconnectReason, useMultiFileAuthState, fetchLatestBaileysVersion, fetchLatestWaWebVersion, initAuthCreds, BufferJSON, proto } from '@whiskeysockets/baileys';
+import pg from 'pg';
 import { Boom } from '@hapi/boom';
 import pino from 'pino';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
@@ -60,6 +61,140 @@ function mcpAuth(req, res, next) {
   const queryToken = String(req.query.token || '').trim();
   if (tokenMatches(bearer) || tokenMatches(queryToken)) return next();
   return res.status(401).json({ error: 'unauthorized' });
+}
+
+
+// ===== שכבת מסד נתונים (Postgres חיצוני): הודעות, אנשי קשר ומצב ההתחברות =====
+const DATABASE_URL = String(process.env.DATABASE_URL || '').trim();
+let pool = null;
+if (DATABASE_URL) {
+  pool = new pg.Pool({ connectionString: DATABASE_URL, max: 4, ssl: { rejectUnauthorized: false } });
+  pool.on('error', (e) => console.error('PG pool error:', e?.message || e));
+}
+async function dbInit() {
+  if (!pool) return;
+  await pool.query(`CREATE TABLE IF NOT EXISTS wa_auth (key TEXT PRIMARY KEY, value TEXT NOT NULL)`);
+  await pool.query(`CREATE TABLE IF NOT EXISTS wa_messages (
+    id TEXT NOT NULL, chat TEXT NOT NULL, from_me BOOLEAN NOT NULL DEFAULT false,
+    sender TEXT, push_name TEXT, msg_type TEXT, body TEXT, ts TIMESTAMPTZ NOT NULL,
+    alt_jid TEXT, group_name TEXT, PRIMARY KEY (id, chat))`);
+  await pool.query(`CREATE INDEX IF NOT EXISTS wa_messages_chat_ts ON wa_messages (chat, ts DESC)`);
+  await pool.query(`CREATE INDEX IF NOT EXISTS wa_messages_ts ON wa_messages (ts DESC)`);
+  await pool.query(`CREATE TABLE IF NOT EXISTS wa_contacts (
+    jid TEXT PRIMARY KEY, name TEXT, notify TEXT, phone TEXT, lid TEXT, updated_at TIMESTAMPTZ DEFAULT now())`);
+}
+
+// מצב התחברות ב-Postgres, כדי ששינוי/הפעלה מחדש של השרת לא ידרשו סריקת QR
+async function usePostgresAuthState() {
+  const read = async (key) => {
+    const r = await pool.query('SELECT value FROM wa_auth WHERE key=$1', [key]);
+    return r.rows[0] ? JSON.parse(r.rows[0].value, BufferJSON.reviver) : null;
+  };
+  const write = (key, data) => pool.query(
+    'INSERT INTO wa_auth(key,value) VALUES($1,$2) ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value',
+    [key, JSON.stringify(data, BufferJSON.replacer)]);
+  const del = (key) => pool.query('DELETE FROM wa_auth WHERE key=$1', [key]);
+  const creds = (await read('creds')) || initAuthCreds();
+  return {
+    state: {
+      creds,
+      keys: {
+        get: async (type, ids) => {
+          const data = {};
+          await Promise.all(ids.map(async (id) => {
+            let v = await read(`${type}-${id}`);
+            if (type === 'app-state-sync-key' && v) v = proto.Message.AppStateSyncKeyData.fromObject(v);
+            data[id] = v;
+          }));
+          return data;
+        },
+        set: async (data) => {
+          const tasks = [];
+          for (const category in data) {
+            for (const id in data[category]) {
+              const v = data[category][id];
+              tasks.push(v ? write(`${category}-${id}`, v) : del(`${category}-${id}`));
+            }
+          }
+          await Promise.all(tasks);
+        },
+      },
+    },
+    saveCreds: () => write('creds', creds),
+  };
+}
+
+function jidToPhone(jid) {
+  const j = String(jid || '');
+  return j.endsWith('@s.whatsapp.net') ? j.split('@')[0].split(':')[0] : '';
+}
+
+async function dbSaveMessage(row) {
+  if (!pool) return;
+  try {
+    await pool.query(
+      `INSERT INTO wa_messages(id,chat,from_me,sender,push_name,msg_type,body,ts,alt_jid,group_name)
+       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+       ON CONFLICT (id,chat) DO UPDATE SET body=CASE WHEN EXCLUDED.body <> '' THEN EXCLUDED.body ELSE wa_messages.body END,
+         push_name=COALESCE(EXCLUDED.push_name, wa_messages.push_name), alt_jid=COALESCE(EXCLUDED.alt_jid, wa_messages.alt_jid)`,
+      [row.id, row.chat, row.fromMe, row.sender || null, row.pushName || null, row.type || null, row.body || '', row.ts, row.altJid || null, row.groupName || null]);
+  } catch (e) { console.error('dbSaveMessage:', e?.message || e); }
+}
+
+async function dbSaveContact(c) {
+  if (!pool || !c?.id) return;
+  const jid = c.id;
+  const phone = jid.endsWith('@s.whatsapp.net') ? jidToPhone(jid) : (jidToPhone(c.phoneNumber) || null);
+  const lid = jid.endsWith('@lid') ? jid : (c.lid || null);
+  try {
+    await pool.query(
+      `INSERT INTO wa_contacts(jid,name,notify,phone,lid) VALUES($1,$2,$3,$4,$5)
+       ON CONFLICT (jid) DO UPDATE SET name=COALESCE(EXCLUDED.name, wa_contacts.name),
+         notify=COALESCE(EXCLUDED.notify, wa_contacts.notify), phone=COALESCE(EXCLUDED.phone, wa_contacts.phone),
+         lid=COALESCE(EXCLUDED.lid, wa_contacts.lid), updated_at=now()`,
+      [jid, c.name || null, c.notify || null, phone, lid]);
+  } catch (e) { console.error('dbSaveContact:', e?.message || e); }
+}
+
+// שיוך lid <-> מספר טלפון
+async function dbLinkLidPhone(lid, pn) {
+  if (!pool || !lid || !pn) return;
+  const phone = jidToPhone(pn);
+  if (!phone) return;
+  try {
+    await pool.query(
+      `INSERT INTO wa_contacts(jid,phone,lid) VALUES($1,$2,$1)
+       ON CONFLICT (jid) DO UPDATE SET phone=EXCLUDED.phone, lid=EXCLUDED.lid, updated_at=now()`, [lid, phone]);
+    await pool.query(
+      `INSERT INTO wa_contacts(jid,phone,lid) VALUES($1,$2,$3)
+       ON CONFLICT (jid) DO UPDATE SET lid=EXCLUDED.lid, updated_at=now()`, [pn, phone, lid]);
+  } catch (e) { console.error('dbLinkLidPhone:', e?.message || e); }
+}
+
+function rowToApi(r) {
+  return {
+    id: r.id, from: r.chat, sender: r.sender, name: r.push_name || (r.from_me ? '[אני]' : 'לקוח'),
+    isFromMe: r.from_me, type: r.msg_type, text: r.body, time: new Date(r.ts).toISOString(),
+    ...(r.group_name ? { group: r.group_name } : {}),
+    ...(r.phone ? { phone: r.phone } : {}), ...(r.contact_name ? { contactName: r.contact_name } : {}),
+  };
+}
+const MSG_SELECT = `SELECT m.*, c.phone AS phone, COALESCE(c.name,c.notify) AS contact_name
+  FROM wa_messages m LEFT JOIN wa_contacts c ON c.jid = m.chat`;
+
+// שליחה + תיעוד ההודעה היוצאת במסד (כך שכל שליחה דרך ה-API תופיע בהיסטוריה)
+async function sendAndLog(jid, payload) {
+  const sent = await sock.sendMessage(jid, payload);
+  try {
+    if (sent?.key?.id) {
+      const body = payload.text || (payload.video ? `[סרטון${payload.caption ? ': ' + payload.caption : ''}]` :
+        payload.image ? `[תמונה${payload.caption ? ': ' + payload.caption : ''}]` :
+        payload.document ? `[מסמך: ${payload.fileName || 'קובץ'}]` : '[הודעה]');
+      await dbSaveMessage({ id: sent.key.id, chat: jid, fromMe: true, sender: 'me', type: 'api-send', body,
+        ts: new Date().toISOString() });
+    }
+  } catch (e) { console.error('sendAndLog:', e?.message || e); }
+  return sent;
 }
 
 let sock;
@@ -190,11 +325,26 @@ async function getAllGroups() {
   return result;
 }
 
+// פותח עטיפות (הודעות זמניות, צפייה חד-פעמית, עריכה וכו') ומחזיר את ההודעה האמיתית
+function unwrapMessage(message) {
+  let m = message;
+  for (let i = 0; i < 6 && m; i++) {
+    const inner = m.ephemeralMessage?.message || m.viewOnceMessage?.message || m.viewOnceMessageV2?.message ||
+      m.viewOnceMessageV2Extension?.message || m.documentWithCaptionMessage?.message ||
+      m.editedMessage?.message || m.deviceSentMessage?.message || m.botInvokeMessage?.message;
+    if (!inner) break;
+    m = inner;
+  }
+  return m;
+}
+
 // חילוץ תוכן טקסטואלי או סוג מדיה
-function extractMessageContent(message) {
+function extractMessageContent(rawMessage) {
+  const message = unwrapMessage(rawMessage);
   if (!message) return '';
   if (message.conversation) return message.conversation;
   if (message.extendedTextMessage?.text) return message.extendedTextMessage.text;
+  if (message.protocolMessage?.editedMessage) return extractMessageContent(message.protocolMessage.editedMessage);
   if (message.imageMessage) return `[תמונה${message.imageMessage.caption ? ': ' + message.imageMessage.caption : ''}]`;
   if (message.audioMessage) return '[הודעה קולית / הקלטה]';
   if (message.videoMessage) return `[סרטון${message.videoMessage.caption ? ': ' + message.videoMessage.caption : ''}]`;
@@ -202,12 +352,65 @@ function extractMessageContent(message) {
   if (message.locationMessage) return `[מיקום ששותף]`;
   if (message.contactMessage || message.contactsArrayMessage) return `[שיתוף איש קשר]`;
   if (message.stickerMessage) return `[מדבקה]`;
-  return '[הודעה]';
+  if (message.buttonsResponseMessage) return message.buttonsResponseMessage.selectedDisplayText || '[תשובת כפתור]';
+  if (message.listResponseMessage) return message.listResponseMessage.title || '[תשובת רשימה]';
+  if (message.templateButtonReplyMessage) return message.templateButtonReplyMessage.selectedDisplayText || '[תשובת תבנית]';
+  if (message.buttonsMessage) return message.buttonsMessage.contentText || '[הודעת כפתורים]';
+  if (message.templateMessage) {
+    const t = message.templateMessage.hydratedTemplate || message.templateMessage.hydratedFourRowTemplate || {};
+    return t.hydratedContentText || '[תבנית]';
+  }
+  if (message.listMessage) return message.listMessage.description || message.listMessage.title || '[רשימה]';
+  if (message.interactiveMessage?.body?.text) return message.interactiveMessage.body.text;
+  if (message.reactionMessage) return `[תגובה ${message.reactionMessage.text || ''}]`;
+  if (message.pollCreationMessage || message.pollCreationMessageV3) return '[סקר]';
+  if (message.protocolMessage || message.senderKeyDistributionMessage) return '';
+  const kinds = Object.keys(message).filter(k => k !== 'messageContextInfo');
+  return kinds.length ? `[הודעה: ${kinds[0]}]` : '';
+}
+
+// עיבוד הודעה אחת ושמירה במסד
+async function ingestMessage(msg, source) {
+  try {
+    if (!msg?.key?.remoteJid || !msg.message) return;
+    const chat = msg.key.remoteJid;
+    if (chat === 'status@broadcast' || chat.endsWith('@broadcast') || chat.endsWith('@newsletter')) return;
+    const isGroup = chat.endsWith('@g.us');
+    let groupName = '';
+    if (isGroup) {
+      groupName = await getGroupName(chat);
+      const isAllowed = ALLOWED_GROUPS.some(allowed => groupName.includes(allowed));
+      if (!isAllowed) return;
+    }
+    const content = extractMessageContent(msg.message);
+    if (!content) return;
+    const tsSec = Number(msg.messageTimestamp?.low ?? msg.messageTimestamp ?? 0) || Math.floor(Date.now() / 1000);
+    const altJid = msg.key.remoteJidAlt || msg.key.participantAlt || null;
+    if (!isGroup && altJid && chat.endsWith('@lid')) await dbLinkLidPhone(chat, altJid);
+    if (!isGroup && altJid && chat.endsWith('@s.whatsapp.net')) await dbLinkLidPhone(altJid, chat);
+    const row = {
+      id: msg.key.id, chat, fromMe: !!msg.key.fromMe, sender: msg.key.participant || (msg.key.fromMe ? 'me' : chat),
+      pushName: msg.key.fromMe ? null : (msg.pushName || null), type: source, body: content,
+      ts: new Date(tsSec * 1000).toISOString(), altJid, groupName,
+    };
+    await dbSaveMessage(row);
+    if (!msg.key.fromMe && msg.pushName && !isGroup) await dbSaveContact({ id: chat, notify: msg.pushName });
+    // גיבוי בזיכרון (למקרה שאין מסד)
+    memoryPush({
+      from: chat, name: isGroup ? `[קבוצה: ${groupName}] ${msg.pushName || ''}` : (msg.key.fromMe ? '[אני]' : (msg.pushName || 'לקוח')),
+      isFromMe: !!msg.key.fromMe, text: content, time: row.ts,
+    });
+  } catch (e) { console.error('ingestMessage:', e?.message || e); }
+}
+function memoryPush(m) {
+  messageHistory.push(m);
+  if (messageHistory.length > 200) messageHistory.shift();
 }
 
 async function connectToWhatsApp() {
   try {
-    const { state, saveCreds } = await useMultiFileAuthState('auth_info_baileys');
+    await dbInit();
+    const { state, saveCreds } = pool ? await usePostgresAuthState() : await useMultiFileAuthState('auth_info_baileys');
     let version;
     for (const fetchIt of [fetchLatestWaWebVersion, fetchLatestBaileysVersion]) {
       const r = await fetchIt();
@@ -220,6 +423,8 @@ async function connectToWhatsApp() {
       logger: pino({ level: 'warn' }),
       printQRInTerminal: false,
       auth: state,
+      syncFullHistory: true,
+      markOnlineOnConnect: false,
     });
 
     sock.ev.on('connection.update', (update) => {
@@ -234,7 +439,8 @@ async function connectToWhatsApp() {
         isConnected = false;
         qrCodeText = '';
         if (statusCode === DisconnectReason.loggedOut) {
-          fs.rmSync('auth_info_baileys', { recursive: true, force: true });
+          if (pool) { pool.query('DELETE FROM wa_auth').catch(() => {}); }
+          else fs.rmSync('auth_info_baileys', { recursive: true, force: true });
         }
         setTimeout(() => connectToWhatsApp(), 3000);
       } else if (connection === 'open') {
@@ -248,35 +454,21 @@ async function connectToWhatsApp() {
     sock.ev.on('creds.update', saveCreds);
 
     sock.ev.on('messages.upsert', async (m) => {
-      const msg = m.messages[0];
-      if (m.type === 'notify' && msg.message) {
-        const sender = msg.key.remoteJid;
-        const isGroup = sender.endsWith('@g.us');
-        const isFromMe = msg.key.fromMe;
-        let chatDisplayName = isFromMe ? '[אני]' : (msg.pushName || 'לקוח');
-
-        // סינון קבוצות בקריאה ושמירה בלבד
-        if (isGroup) {
-          const groupTitle = await getGroupName(sender);
-          const isAllowed = ALLOWED_GROUPS.some(allowed => groupTitle.includes(allowed));
-          if (!isAllowed) return; // התעלמות מקבוצות שלא ברשימה המאושרת
-          chatDisplayName = `[קבוצה: ${groupTitle}] ${chatDisplayName}`;
-        }
-
-        const content = extractMessageContent(msg.message);
-
-        if (content) {
-          messageHistory.push({
-            from: sender,
-            name: chatDisplayName,
-            isFromMe,
-            text: content,
-            time: new Date().toISOString(),
-          });
-          if (messageHistory.length > 200) messageHistory.shift();
-        }
-      }
+      for (const msg of m.messages || []) await ingestMessage(msg, m.type);
     });
+
+    // היסטוריה שנשלחת מהטלפון בעת חיבור
+    sock.ev.on('messaging-history.set', async ({ messages, contacts, lidPnMappings }) => {
+      try {
+        for (const c of contacts || []) await dbSaveContact(c);
+        for (const mp of lidPnMappings || []) await dbLinkLidPhone(mp.lid, mp.pn);
+        for (const msg of messages || []) await ingestMessage(msg, 'history');
+        console.log(`history sync: ${messages?.length || 0} messages, ${contacts?.length || 0} contacts`);
+      } catch (e) { console.error('history.set:', e?.message || e); }
+    });
+    sock.ev.on('contacts.upsert', async (cs) => { for (const c of cs || []) await dbSaveContact(c); });
+    sock.ev.on('contacts.update', async (cs) => { for (const c of cs || []) await dbSaveContact(c); });
+    sock.ev.on('lid-mapping.update', async ({ lid, pn }) => { await dbLinkLidPhone(lid, pn); });
   } catch (err) {
     lastErrorMsg = err?.message || String(err);
     console.error('WhatsApp connect error:', err);
@@ -309,10 +501,27 @@ app.get('/qr', (req, res) => {
   }
 });
 
+// מחזיר את כל מזהי השיחה התואמים (lid + מספר) לשאילתה
+async function resolveChatIds(q) {
+  const query = String(q || '').trim();
+  const out = new Set();
+  if (/@(lid|s\.whatsapp\.net|g\.us)$/.test(query)) out.add(query);
+  const digits = query.replace(/[^0-9]/g, '');
+  const phoneLike = digits.length >= 7 ? (digits.startsWith('0') ? '972' + digits.slice(1) : digits) : null;
+  const r = await pool.query(
+    `SELECT jid,lid,phone FROM wa_contacts WHERE jid=$1 OR lid=$1 OR phone=$2 OR lower(coalesce(name,'')) LIKE $3 OR lower(coalesce(notify,'')) LIKE $3 LIMIT 20`,
+    [query, phoneLike, `%${query.toLowerCase()}%`]);
+  for (const x of r.rows) { out.add(x.jid); if (x.lid) out.add(x.lid); if (x.phone) out.add(`${x.phone}@s.whatsapp.net`); }
+  if (phoneLike) out.add(`${phoneLike}@s.whatsapp.net`);
+  const g = await pool.query(`SELECT DISTINCT chat FROM wa_messages WHERE group_name ILIKE $1 LIMIT 5`, [`%${query}%`]);
+  for (const x of g.rows) out.add(x.chat);
+  return [...out];
+}
+
 // שרת MCP מורחב עבור Gemini Spark
 function createMcpServer() {
   const server = new Server(
-    { name: 'whatsapp-mcp', version: '2.3.0' },
+    { name: 'whatsapp-mcp', version: '3.0.0' },
     { capabilities: { tools: {} } }
   );
 
@@ -328,6 +537,24 @@ function createMcpServer() {
             search: { type: 'string', description: 'סינון לפי מילת מפתח, שם לקוח או מספר טלפון (אופציונלי)' },
           },
         },
+      },
+      {
+        name: 'get_chat_history',
+        description: 'היסטוריית שיחה מלאה עם איש קשר או קבוצה מהמסד הקבוע (לא מוגבלת ל-200). chat = מזהה (@lid / @s.whatsapp.net / @g.us) או מספר טלפון או שם.',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            chat: { type: 'string', description: 'מזהה שיחה, מספר טלפון או שם איש קשר' },
+            count: { type: 'number', description: 'כמות הודעות (ברירת מחדל 100, מקסימום 1000)' },
+            before: { type: 'string', description: 'ISO time: רק הודעות לפני זמן זה (לדפדוף אחורה)' },
+          },
+          required: ['chat'],
+        },
+      },
+      {
+        name: 'resolve_contact',
+        description: 'התאמת מזהה (@lid), מספר טלפון או שם לאיש קשר: מחזיר מספר טלפון, שם שמור באנשי הקשר, ושם הפרופיל.',
+        inputSchema: { type: 'object', properties: { query: { type: 'string', description: 'מזהה lid, מספר או חלק משם' } }, required: ['query'] },
       },
       {
         name: 'send_whatsapp_message',
@@ -416,19 +643,53 @@ function createMcpServer() {
 
     // 1. שליפת הודעות אחרונות
     if (name === 'get_recent_messages') {
-      const count = args?.count || 15;
+      const count = Math.min(Number(args?.count) || 15, 1000);
       const search = args?.search?.toLowerCase();
+      if (pool) {
+        const params = [];
+        let where = '';
+        if (search) {
+          params.push(`%${search}%`);
+          where = `WHERE lower(m.body) LIKE $1 OR lower(coalesce(m.push_name,'')) LIKE $1 OR m.chat LIKE $1 OR coalesce(c.phone,'') LIKE $1 OR lower(coalesce(c.name,c.notify,'')) LIKE $1`;
+        }
+        params.push(count);
+        const r = await pool.query(`${MSG_SELECT} ${where} ORDER BY m.ts DESC LIMIT $${params.length}`, params);
+        return { content: [{ type: 'text', text: JSON.stringify({ isConnected, messages: r.rows.reverse().map(rowToApi) }) }] };
+      }
       let filtered = messageHistory;
       if (search) {
         filtered = filtered.filter(m =>
-          m.text.toLowerCase().includes(search) ||
-          m.name.toLowerCase().includes(search) ||
-          m.from.includes(search)
-        );
+          m.text.toLowerCase().includes(search) || m.name.toLowerCase().includes(search) || m.from.includes(search));
       }
       return {
         content: [{ type: 'text', text: JSON.stringify({ isConnected, messages: filtered.slice(-count) }) }],
       };
+    }
+
+    // 1a. היסטוריית שיחה
+    if (name === 'get_chat_history') {
+      if (!pool) throw new Error('אין מסד נתונים מוגדר.');
+      const count = Math.min(Number(args?.count) || 100, 1000);
+      const chats = await resolveChatIds(args.chat);
+      if (!chats.length) return { content: [{ type: 'text', text: JSON.stringify({ chats: [], messages: [] }) }] };
+      const params = [chats];
+      let where = 'WHERE m.chat = ANY($1)';
+      if (args.before) { params.push(args.before); where += ` AND m.ts < $${params.length}`; }
+      params.push(count);
+      const r = await pool.query(`${MSG_SELECT} ${where} ORDER BY m.ts DESC LIMIT $${params.length}`, params);
+      return { content: [{ type: 'text', text: JSON.stringify({ chats, messages: r.rows.reverse().map(rowToApi) }) }] };
+    }
+
+    // 1b. התאמת איש קשר
+    if (name === 'resolve_contact') {
+      if (!pool) throw new Error('אין מסד נתונים מוגדר.');
+      const q = String(args.query || '').trim();
+      const digits = q.replace(/[^0-9]/g, '');
+      const phoneLike = digits.length >= 7 ? (digits.startsWith('0') ? '972' + digits.slice(1) : digits) : null;
+      const r = await pool.query(
+        `SELECT jid,name,notify,phone,lid FROM wa_contacts WHERE jid=$1 OR lid=$1 OR phone=$2 OR lower(coalesce(name,'')) LIKE $3 OR lower(coalesce(notify,'')) LIKE $3 LIMIT 20`,
+        [q, phoneLike, `%${q.toLowerCase()}%`]);
+      return { content: [{ type: 'text', text: JSON.stringify(r.rows) }] };
     }
 
     // 2. שליחת הודעה
@@ -437,7 +698,7 @@ function createMcpServer() {
         throw new Error('וואטסאפ אינו מחובר כרגע. אנא ודא חיבור בשרת.');
       }
       const targetJid = formatToJid(args.phone);
-      await sock.sendMessage(targetJid, { text: args.message });
+      await sendAndLog(targetJid, { text: args.message });
       return {
         content: [{ type: 'text', text: `ההודעה נשלחה בהצלחה אל ${args.phone}!` }],
       };
@@ -445,18 +706,19 @@ function createMcpServer() {
 
     // 3. רשימת לקוחות ושיחות פעילות
     if (name === 'list_active_chats') {
+      if (pool) {
+        const r = await pool.query(`SELECT DISTINCT ON (m.chat) m.*, c.phone AS phone, COALESCE(c.name,c.notify) AS contact_name
+          FROM wa_messages m LEFT JOIN wa_contacts c ON c.jid=m.chat ORDER BY m.chat, m.ts DESC`);
+        const rows = r.rows.sort((a, b) => new Date(b.ts) - new Date(a.ts)).slice(0, 200).map(x => ({
+          from: x.chat, name: x.contact_name || x.push_name || '', phone: x.phone || '', lastMessage: x.body,
+          lastTime: new Date(x.ts).toISOString(), lastFromMe: x.from_me }));
+        return { content: [{ type: 'text', text: JSON.stringify(rows) }] };
+      }
       const chatsMap = new Map();
       for (const m of messageHistory) {
-        chatsMap.set(m.from, {
-          from: m.from,
-          name: m.name,
-          lastMessage: m.text,
-          lastTime: m.time,
-        });
+        chatsMap.set(m.from, { from: m.from, name: m.name, lastMessage: m.text, lastTime: m.time });
       }
-      return {
-        content: [{ type: 'text', text: JSON.stringify(Array.from(chatsMap.values())) }],
-      };
+      return { content: [{ type: 'text', text: JSON.stringify(Array.from(chatsMap.values())) }] };
     }
 
     // 4. רשימת כל הקבוצות
@@ -479,7 +741,7 @@ function createMcpServer() {
         throw new Error(`לא נמצאה קבוצה התואמת ל-"${query}".`);
       }
 
-      await sock.sendMessage(target.jid, { text: args.message });
+      await sendAndLog(target.jid, { text: args.message });
       return {
         content: [{ type: 'text', text: `ההודעה נשלחה בהצלחה לקבוצה "${target.name}"!` }],
       };
@@ -499,7 +761,7 @@ function createMcpServer() {
       const target = await resolveRecipient(recipient);
       const messagePayload = buildMediaPayload({ mediaType, url, base64, caption, mimetype, fileName });
 
-      await sock.sendMessage(target.jid, messagePayload);
+      await sendAndLog(target.jid, messagePayload);
       return {
         content: [{ type: 'text', text: `הקובץ (${mediaType}) נשלח בהצלחה אל ${target.label}!` }],
       };
@@ -525,14 +787,14 @@ function createMcpServer() {
           try {
             const target = await resolveRecipient(item.recipient);
             if (item.message) {
-              await sock.sendMessage(target.jid, { text: item.message });
+              await sendAndLog(target.jid, { text: item.message });
               if (item.mediaType && item.url) {
                 await sleep(1500);
               }
             }
             if (item.mediaType && item.url) {
               const payload = buildMediaPayload(item);
-              await sock.sendMessage(target.jid, payload);
+              await sendAndLog(target.jid, payload);
             }
             results.push({ recipient: item.recipient, status: 'sent' });
             console.log(`[BULK ${i + 1}/${items.length}] Sent to ${item.recipient}`);
@@ -647,3 +909,4 @@ app.post('/mcp/messages', mcpAuth, async (req, res) => {
 app.listen(PORT, () => {
   console.log(`Server listening on port ${PORT}`);
 });
+

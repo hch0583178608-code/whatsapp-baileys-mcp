@@ -1,7 +1,7 @@
 import express from 'express';
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs';
-import makeWASocketImport, { DisconnectReason, useMultiFileAuthState, fetchLatestBaileysVersion, fetchLatestWaWebVersion, initAuthCreds, BufferJSON, proto } from '@whiskeysockets/baileys';
+import makeWASocketImport, { DisconnectReason, useMultiFileAuthState, fetchLatestBaileysVersion, fetchLatestWaWebVersion, initAuthCreds, BufferJSON, proto, downloadMediaMessage } from '@whiskeysockets/baileys';
 import pg from 'pg';
 import { Boom } from '@hapi/boom';
 import pino from 'pino';
@@ -82,6 +82,37 @@ async function dbInit() {
   await pool.query(`CREATE INDEX IF NOT EXISTS wa_messages_ts ON wa_messages (ts DESC)`);
   await pool.query(`CREATE TABLE IF NOT EXISTS wa_contacts (
     jid TEXT PRIMARY KEY, name TEXT, notify TEXT, phone TEXT, lid TEXT, updated_at TIMESTAMPTZ DEFAULT now())`);
+  await pool.query(`CREATE TABLE IF NOT EXISTS wa_media (
+    id TEXT NOT NULL, chat TEXT NOT NULL, media_kind TEXT, mimetype TEXT,
+    seconds INT, file_size BIGINT, data BYTEA, ts TIMESTAMPTZ DEFAULT now(),
+    PRIMARY KEY (id, chat))`);
+}
+
+// הורדת מדיה נכנסת (הודעה קולית, תמונה, סרטון, מסמך) ושמירתה במסד
+async function dbSaveMedia(msg) {
+  if (!pool) return;
+  try {
+    const m = unwrapMessage(msg.message);
+    if (!m) return;
+    let kind = null, meta = null;
+    if (m.audioMessage) { kind = 'audio'; meta = m.audioMessage; }
+    else if (m.imageMessage) { kind = 'image'; meta = m.imageMessage; }
+    else if (m.videoMessage) { kind = 'video'; meta = m.videoMessage; }
+    else if (m.documentMessage) { kind = 'document'; meta = m.documentMessage; }
+    else if (m.stickerMessage) { kind = 'sticker'; meta = m.stickerMessage; }
+    if (!kind || !meta) return;
+    const buf = await downloadMediaMessage(msg, 'buffer', {});
+    if (!buf || !buf.length) return;
+    if (buf.length > 30 * 1024 * 1024) { console.log('media too large, skipped:', buf.length); return; }
+    await pool.query(
+      `INSERT INTO wa_media(id,chat,media_kind,mimetype,seconds,file_size,data,ts)
+       VALUES($1,$2,$3,$4,$5,$6,$7,to_timestamp($8))
+       ON CONFLICT (id,chat) DO UPDATE SET data=EXCLUDED.data, mimetype=EXCLUDED.mimetype`,
+      [msg.key.id, msg.key.remoteJid, kind, meta.mimetype || null,
+       meta.seconds || null, buf.length, buf,
+       Number(msg.messageTimestamp?.low ?? msg.messageTimestamp ?? 0) || Math.floor(Date.now() / 1000)]);
+    console.log(`media saved: ${kind} ${buf.length} bytes (${msg.key.id})`);
+  } catch (e) { console.error('dbSaveMedia:', e?.message || e); }
 }
 
 // מצב התחברות ב-Postgres, כדי ששינוי/הפעלה מחדש של השרת לא ידרשו סריקת QR
@@ -189,7 +220,8 @@ async function sendAndLog(jid, payload) {
     if (sent?.key?.id) {
       const body = payload.text || (payload.video ? `[סרטון${payload.caption ? ': ' + payload.caption : ''}]` :
         payload.image ? `[תמונה${payload.caption ? ': ' + payload.caption : ''}]` :
-        payload.document ? `[מסמך: ${payload.fileName || 'קובץ'}]` : '[הודעה]');
+        payload.document ? `[מסמך: ${payload.fileName || 'קובץ'}]` :
+        payload.audio ? '[הודעה קולית]' : '[הודעה]');
       await dbSaveMessage({ id: sent.key.id, chat: jid, fromMe: true, sender: 'me', type: 'api-send', body,
         ts: new Date().toISOString() });
     }
@@ -265,7 +297,14 @@ function buildMediaPayload({ mediaType, url, base64, caption, mimetype, fileName
       ...(caption ? { caption } : {}),
     };
   }
-  throw new Error(`סוג מדיה לא נתמך: ${mediaType}. יש לבחור image, video או document.`);
+  if (mediaType === 'audio') {
+    return {
+      audio: mediaSource,
+      mimetype: mimetype || 'audio/ogg; codecs=opus',
+      ptt: true,
+    };
+  }
+  throw new Error(`סוג מדיה לא נתמך: ${mediaType}. יש לבחור image, video, document או audio.`);
 }
 
 // זיהוי יעד שליחה: מספר טלפון, מזהה JID, או שם קבוצה
@@ -394,6 +433,7 @@ async function ingestMessage(msg, source) {
       ts: new Date(tsSec * 1000).toISOString(), altJid, groupName,
     };
     await dbSaveMessage(row);
+    if (source === 'notify') await dbSaveMedia(msg);
     if (!msg.key.fromMe && msg.pushName && !isGroup) await dbSaveContact({ id: chat, notify: msg.pushName });
     // גיבוי בזיכרון (למקרה שאין מסד)
     memoryPush({
@@ -557,6 +597,18 @@ function createMcpServer() {
         inputSchema: { type: 'object', properties: { query: { type: 'string', description: 'מזהה lid, מספר או חלק משם' } }, required: ['query'] },
       },
       {
+        name: 'get_message_media',
+        description: 'שליפת מדיה שהתקבלה (הודעה קולית, תמונה, סרטון, מסמך) לפי מזהה ההודעה. מחזיר base64, סוג ו-mimetype. המדיה נשמרת רק להודעות שהתקבלו אחרי השדרוג.',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            id: { type: 'string', description: 'מזהה ההודעה (id משורת ההודעה)' },
+            chat: { type: 'string', description: 'מזהה השיחה (@lid / @g.us / @s.whatsapp.net) - אופציונלי, מזרז את החיפוש' },
+          },
+          required: ['id'],
+        },
+      },
+      {
         name: 'send_whatsapp_message',
         description: 'שליחת הודעת וואטסאפ לכל מספר טלפון (חדש או קיים). מתאים גם למספרים שלא שמורים באנשי קשר.',
         inputSchema: {
@@ -592,12 +644,12 @@ function createMcpServer() {
       },
       {
         name: 'send_whatsapp_media',
-        description: 'שליחת תמונה, סרטון או מסמך בוואטסאפ לכל מספר טלפון או לכל קבוצה (לפי שם קבוצה או מזהה). תומך בקישור ישיר (URL, כולל Google Drive) או ב-Base64.',
+        description: 'שליחת תמונה, סרטון, מסמך או הודעה קולית (audio) בוואטסאפ לכל מספר טלפון או לכל קבוצה (לפי שם קבוצה או מזהה). תומך בקישור ישיר (URL, כולל Google Drive) או ב-Base64.',
         inputSchema: {
           type: 'object',
           properties: {
             recipient: { type: 'string', description: 'מספר טלפון (למשל 0501234567), שם קבוצה (או חלק ממנו), או מזהה קבוצה (@g.us)' },
-            mediaType: { type: 'string', enum: ['image', 'video', 'document'], description: 'סוג המדיה לשליחה: image, video או document' },
+            mediaType: { type: 'string', enum: ['image', 'video', 'document', 'audio'], description: 'סוג המדיה לשליחה: image, video, document או audio (הודעה קולית)' },
             url: { type: 'string', description: 'כתובת URL ציבורית לקובץ (אופציונלי אם מסופק base64)' },
             base64: { type: 'string', description: 'תוכן הקובץ מקודד ב-Base64 (אופציונלי אם מסופק url)' },
             caption: { type: 'string', description: 'כיתוב שיופיע מתחת למדיה (אופציונלי)' },
@@ -621,7 +673,7 @@ function createMcpServer() {
                 properties: {
                   recipient: { type: 'string', description: 'מספר טלפון, שם קבוצה או JID' },
                   message: { type: 'string', description: 'הודעת טקסט ראשונה לשליחה לפני המדיה (אופציונלי)' },
-                  mediaType: { type: 'string', enum: ['image', 'video', 'document'], description: 'סוג המדיה (אופציונלי)' },
+                  mediaType: { type: 'string', enum: ['image', 'video', 'document', 'audio'], description: 'סוג המדיה (אופציונלי)' },
                   url: { type: 'string', description: 'קישור למדיה, כולל Google Drive (אופציונלי)' },
                   caption: { type: 'string', description: 'כיתוב מתחת למדיה, למשל קישור וואטסאפ אישי (אופציונלי)' },
                   mimetype: { type: 'string', description: 'סוג MIME (אופציונלי)' },
@@ -640,6 +692,23 @@ function createMcpServer() {
 
   server.setRequestHandler(CallToolRequestSchema, async (request) => {
     const { name, arguments: args } = request.params;
+
+    // 0. שליפת מדיה נכנסת
+    if (name === 'get_message_media') {
+      if (!pool) throw new Error('אין מסד נתונים מוגדר.');
+      const mid = String(args?.id || '').trim();
+      if (!mid) throw new Error('יש לציין מזהה הודעה (id).');
+      const chatArg = String(args?.chat || '').trim();
+      let r;
+      if (chatArg) {
+        r = await pool.query('SELECT media_kind,mimetype,seconds,file_size,encode(data,\'base64\') AS b64,ts FROM wa_media WHERE id=$1 AND chat=$2', [mid, chatArg]);
+      } else {
+        r = await pool.query('SELECT media_kind,mimetype,seconds,file_size,encode(data,\'base64\') AS b64,ts FROM wa_media WHERE id=$1 ORDER BY ts DESC LIMIT 1', [mid]);
+      }
+      if (!r.rows.length) throw new Error('לא נמצאה מדיה להודעה זו (ייתכן שהתקבלה לפני השדרוג).');
+      const row = r.rows[0];
+      return { content: [{ type: 'text', text: JSON.stringify({ kind: row.media_kind, mimetype: row.mimetype, seconds: row.seconds, size: row.file_size, ts: row.ts, base64: row.b64 }) }] };
+    }
 
     // 1. שליפת הודעות אחרונות
     if (name === 'get_recent_messages') {

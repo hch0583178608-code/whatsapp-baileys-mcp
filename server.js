@@ -433,7 +433,15 @@ async function ingestMessage(msg, source) {
       ts: new Date(tsSec * 1000).toISOString(), altJid, groupName,
     };
     await dbSaveMessage(row);
-    if (source === 'notify') await dbSaveMedia(msg);
+    // Keep live capture unchanged. During catch-up only keep ordinary inbound PDFs from private chats.
+    const envelope = msg.message;
+    const wrappedDocument = envelope.documentWithCaptionMessage?.message;
+    const ordinaryPdf = envelope.documentMessage ?? wrappedDocument?.documentMessage;
+    const privateChat = chat.endsWith('@lid') || chat.endsWith('@s.whatsapp.net');
+    if (source === 'notify' || (source === 'append' && !msg.key.fromMe && privateChat &&
+        ordinaryPdf?.mimetype?.toLowerCase() === 'application/pdf')) {
+      await dbSaveMedia(msg);
+    }
     if (!msg.key.fromMe && msg.pushName && !isGroup) await dbSaveContact({ id: chat, notify: msg.pushName });
     // גיבוי בזיכרון (למקרה שאין מסד)
     memoryPush({

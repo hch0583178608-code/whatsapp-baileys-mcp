@@ -1,6 +1,7 @@
 import express from 'express';
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs';
+import { channel } from 'node:diagnostics_channel';
 import makeWASocketImport, { DisconnectReason, useMultiFileAuthState, fetchLatestBaileysVersion, fetchLatestWaWebVersion, initAuthCreds, BufferJSON, proto, downloadMediaMessage } from '@whiskeysockets/baileys';
 import pg from 'pg';
 import { Boom } from '@hapi/boom';
@@ -22,6 +23,83 @@ const makeWASocket = typeof makeWASocketImport === 'function' ? makeWASocketImpo
 
 const app = express();
 const PORT = process.env.PORT || 3000;
+
+// Optional egress diagnosis. No endpoints, requests, or payload logging.
+function createBandwidthDiagnostics({ emit = line => console.log(line), clock = Date.now } = {}) {
+  const buckets = ['database', 'whatsapp_transport', 'whatsapp_https', 'other_node_http'];
+  const operations = ['media_saved_audio', 'media_saved_image', 'media_saved_video',
+    'media_saved_document', 'media_saved_sticker', 'media_write_attempt', 'media_export',
+    'wa_buffer_send_attempt', 'wa_url_send_attempt', 'wa_connection_open', 'wa_connection_close'];
+  const tracked = new Map();
+  const known = new WeakSet();
+  const record = keys => Object.fromEntries(keys.map(k => [k, 0]));
+  let wire = record(buckets), observed = record(buckets), count = record(operations), payload = record(operations);
+  let skipped = 0, started = clock();
+  function capture(socket, t) {
+    const bytes = socket.bytesWritten;
+    if (Number.isSafeInteger(bytes) && bytes >= t.last) {
+      wire[t.bucket] += bytes - t.last;
+      t.last = bytes;
+    }
+  }
+  function track(socket, bucket) {
+    if (!buckets.includes(bucket) || !socket || typeof socket.once !== 'function' || known.has(socket)) return;
+    if (tracked.size >= 64) { skipped++; return; }
+    if (!Number.isSafeInteger(socket.bytesWritten) || socket.bytesWritten < 0) { skipped++; return; }
+    known.add(socket);
+    const t = { bucket, last: 0 };
+    tracked.set(socket, t);
+    observed[bucket]++;
+    // Account for traffic written before attachment, e.g. the DB handshake.
+    capture(socket, t);
+    socket.once('close', () => {
+      try { capture(socket, t); } catch {}
+      tracked.delete(socket);
+    });
+  }
+  function request(req) {
+    try {
+      const host = String(req.host || '').toLowerCase();
+      const whatsapp = host === 'whatsapp.net' || host.endsWith('.whatsapp.net') ||
+        host === 'whatsapp.com' || host.endsWith('.whatsapp.com');
+      const isWebSocket = req.getHeader('upgrade') === 'websocket';
+      // Host is used only for local classification, never retained or emitted.
+      const bucket = whatsapp ? (isWebSocket ? 'whatsapp_transport' : 'whatsapp_https') : 'other_node_http';
+      if (req.socket) track(req.socket, bucket);
+      else req.once('socket', socket => { try { track(socket, bucket); } catch {} });
+    } catch {}
+  }
+  function note(operation, bytes = 0) {
+    if (!Object.hasOwn(count, operation)) return;
+    count[operation]++;
+    if (Number.isSafeInteger(bytes) && bytes >= 0) payload[operation] += bytes;
+  }
+  function flush() {
+    const end = clock();
+    for (const [socket, t] of tracked) capture(socket, t);
+    if (skipped || Object.values(wire).some(Boolean) || Object.values(count).some(Boolean)) {
+      emit('bridge_egress_aggregate ' + JSON.stringify({
+        version: 1, start: new Date(started).toISOString(), end: new Date(end).toISOString(),
+        outboundSocketBytes: wire, socketsFirstObserved: observed, skippedSocketAttachments: skipped,
+        operationCounts: count, operationPayloadBytes: payload,
+      }));
+    }
+    wire = record(buckets); observed = record(buckets); count = record(operations); payload = record(operations);
+    skipped = 0; started = end;
+  }
+  return { track, request, note, flush };
+}
+const bandwidth = process.env.BRIDGE_EGRESS_DIAGNOSTICS === '1' ? createBandwidthDiagnostics() : null;
+if (bandwidth) {
+  channel('http.client.request.start').subscribe(({ request }) => bandwidth.request(request));
+  const report = () => {
+    try { bandwidth.flush(); } catch {}
+    const hour = 60 * 60 * 1000;
+    setTimeout(report, hour - (Date.now() % hour)).unref();
+  };
+  const hour = 60 * 60 * 1000;
+  setTimeout(report, hour - (Date.now() % hour)).unref();
+}
 
 // רשימת הקבוצות המאושרות לשמירה ולקריאה בלבד (השליחה פתוחה לכל הקבוצות):
 const ALLOWED_GROUPS = [
@@ -70,6 +148,7 @@ let pool = null;
 if (DATABASE_URL) {
   pool = new pg.Pool({ connectionString: DATABASE_URL, max: 4, ssl: { rejectUnauthorized: false } });
   pool.on('error', (e) => console.error('PG pool error:', e?.message || e));
+  if (bandwidth) pool.on('connect', client => { try { bandwidth.track(client.connection?.stream, 'database'); } catch {} });
 }
 async function dbInit() {
   if (!pool) return;
@@ -104,6 +183,7 @@ async function dbSaveMedia(msg) {
     const buf = await downloadMediaMessage(msg, 'buffer', {});
     if (!buf || !buf.length) return;
     if (buf.length > 30 * 1024 * 1024) { console.log('media too large, skipped:', buf.length); return; }
+    bandwidth?.note('media_write_attempt', buf.length);
     await pool.query(
       `INSERT INTO wa_media(id,chat,media_kind,mimetype,seconds,file_size,data,ts)
        VALUES($1,$2,$3,$4,$5,$6,$7,to_timestamp($8))
@@ -111,6 +191,7 @@ async function dbSaveMedia(msg) {
       [msg.key.id, msg.key.remoteJid, kind, meta.mimetype || null,
        meta.seconds || null, buf.length, buf,
        Number(msg.messageTimestamp?.low ?? msg.messageTimestamp ?? 0) || Math.floor(Date.now() / 1000)]);
+    bandwidth?.note('media_saved_' + kind, buf.length);
     console.log(`media saved: ${kind} ${buf.length} bytes (${msg.key.id})`);
   } catch (e) { console.error('dbSaveMedia:', e?.message || e); }
 }
@@ -215,6 +296,11 @@ const MSG_SELECT = `SELECT m.*, c.phone AS phone, COALESCE(c.name,c.notify) AS c
 
 // שליחה + תיעוד ההודעה היוצאת במסד (כך שכל שליחה דרך ה-API תופיע בהיסטוריה)
 async function sendAndLog(jid, payload) {
+  if (bandwidth) {
+    const media = payload.video ?? payload.image ?? payload.document ?? payload.audio;
+    if (Buffer.isBuffer(media)) bandwidth.note('wa_buffer_send_attempt', media.length);
+    else if (media?.url) bandwidth.note('wa_url_send_attempt');
+  }
   const sent = await sock.sendMessage(jid, payload);
   try {
     if (sent?.key?.id) {
@@ -482,6 +568,7 @@ async function connectToWhatsApp() {
         lastErrorMsg = '';
       }
       if (connection === 'close') {
+        bandwidth?.note('wa_connection_close');
         const statusCode = lastDisconnect?.error?.output?.statusCode;
         lastErrorMsg = `${lastDisconnect?.error?.message || "Disconnected"} (code: ${statusCode || "unknown"}, ${JSON.stringify(lastDisconnect?.error?.data || {})})`; console.error("WA close:", lastErrorMsg);
         isConnected = false;
@@ -492,6 +579,7 @@ async function connectToWhatsApp() {
         }
         setTimeout(() => connectToWhatsApp(), 3000);
       } else if (connection === 'open') {
+        bandwidth?.note('wa_connection_open');
         isConnected = true;
         qrCodeText = '';
         lastErrorMsg = '';
@@ -715,6 +803,7 @@ function createMcpServer() {
       }
       if (!r.rows.length) throw new Error('לא נמצאה מדיה להודעה זו (ייתכן שהתקבלה לפני השדרוג).');
       const row = r.rows[0];
+      bandwidth?.note('media_export', typeof row.b64 === 'string' ? row.b64.length : 0);
       return { content: [{ type: 'text', text: JSON.stringify({ kind: row.media_kind, mimetype: row.mimetype, seconds: row.seconds, size: row.file_size, ts: row.ts, base64: row.b64 }) }] };
     }
 

@@ -180,6 +180,12 @@ async function dbSaveMedia(msg) {
     else if (m.documentMessage) { kind = 'document'; meta = m.documentMessage; }
     else if (m.stickerMessage) { kind = 'sticker'; meta = m.stickerMessage; }
     if (!kind || !meta) return;
+    const isIncomingGroupVideo = !msg.key.fromMe && msg.key.remoteJid.endsWith('@g.us') &&
+      (kind === 'video' || (kind === 'document' && String(meta.mimetype || '').toLowerCase().startsWith('video/')));
+    if (process.env.BRIDGE_SKIP_INBOUND_GROUP_VIDEO === '1' && isIncomingGroupVideo) {
+      bandwidth?.note('media_skipped_group_video');
+      return;
+    }
     const buf = await downloadMediaMessage(msg, 'buffer', {});
     if (!buf || !buf.length) return;
     if (buf.length > 30 * 1024 * 1024) { console.log('media too large, skipped:', buf.length); return; }

@@ -1,0 +1,21 @@
+{
+  "name": "wa-personal-bridge",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.0.0",
+    "@whiskeysockets/baileys": "7.0.0-rc14",
+    "express": "^4.19.2",
+    "pino": "^8.21.0",
+    "pg": "^8.11.3",
+    "qrcode": "^1.5.4"
+  }
+}

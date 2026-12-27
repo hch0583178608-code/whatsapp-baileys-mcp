@@ -166,15 +166,14 @@ async function dbInit() {
     id TEXT NOT NULL, chat TEXT NOT NULL, media_kind TEXT, mimetype TEXT,
     seconds INT, file_size BIGINT, data BYTEA, ts TIMESTAMPTZ DEFAULT now(),
     PRIMARY KEY (id, chat))`);
+  // On-demand media (Dec 27 2026): keep the media message itself so a file can be
+  // fetched later from WhatsApp without storing its bytes here.
+  await pool.query(`ALTER TABLE wa_media ADD COLUMN IF NOT EXISTS message_json TEXT`);
 }
 
 // הורדת מדיה נכנסת (הודעה קולית, תמונה, סרטון, מסמך) ושמירתה במסד
 async function dbSaveMedia(msg) {
   if (!pool) return;
-  // Quota saver (Dec 27 2026): media bytes are no longer written to the database by default.
-  // They were the main cause of the Neon 5 GB transfer limit and the Render bandwidth overage.
-  // Set BRIDGE_STORE_MEDIA=1 to restore the old behaviour.
-  if (process.env.BRIDGE_STORE_MEDIA !== '1') return;
   try {
     const m = unwrapMessage(msg.message);
     if (!m) return;
@@ -185,6 +184,22 @@ async function dbSaveMedia(msg) {
     else if (m.documentMessage) { kind = 'document'; meta = m.documentMessage; }
     else if (m.stickerMessage) { kind = 'sticker'; meta = m.stickerMessage; }
     if (!kind || !meta) return;
+
+    // Quota saver (Dec 27 2026): the bytes are not written to the database by default;
+    // only the media message is kept, so get_message_media can fetch the file on demand.
+    if (process.env.BRIDGE_STORE_MEDIA !== '1') {
+      await pool.query(
+        `INSERT INTO wa_media(id,chat,media_kind,mimetype,seconds,file_size,data,message_json,ts)
+         VALUES($1,$2,$3,$4,$5,$6,NULL,$7,to_timestamp($8))
+         ON CONFLICT (id,chat) DO UPDATE SET media_kind=EXCLUDED.media_kind,
+           mimetype=EXCLUDED.mimetype, message_json=EXCLUDED.message_json`,
+        [msg.key.id, msg.key.remoteJid, kind, meta.mimetype || null,
+         meta.seconds || null, meta.fileLength ? Number(meta.fileLength?.low ?? meta.fileLength) : null,
+         JSON.stringify(msg.message, BufferJSON.replacer),
+         Number(msg.messageTimestamp?.low ?? msg.messageTimestamp ?? 0) || Math.floor(Date.now() / 1000)]);
+      bandwidth?.note('media_indexed_' + kind);
+      return;
+    }
     const isIncomingGroupVideo = !msg.key.fromMe && msg.key.remoteJid.endsWith('@g.us') &&
       (kind === 'video' || (kind === 'document' && String(meta.mimetype || '').toLowerCase().startsWith('video/')));
     if (process.env.BRIDGE_SKIP_INBOUND_GROUP_VIDEO === '1' && isIncomingGroupVideo) {
@@ -831,12 +846,22 @@ function createMcpServer() {
       const chatArg = String(args?.chat || '').trim();
       let r;
       if (chatArg) {
-        r = await pool.query('SELECT media_kind,mimetype,seconds,file_size,encode(data,\'base64\') AS b64,ts FROM wa_media WHERE id=$1 AND chat=$2', [mid, chatArg]);
+        r = await pool.query('SELECT media_kind,mimetype,seconds,file_size,encode(data,\'base64\') AS b64,message_json,chat,ts FROM wa_media WHERE id=$1 AND chat=$2', [mid, chatArg]);
       } else {
-        r = await pool.query('SELECT media_kind,mimetype,seconds,file_size,encode(data,\'base64\') AS b64,ts FROM wa_media WHERE id=$1 ORDER BY ts DESC LIMIT 1', [mid]);
+        r = await pool.query('SELECT media_kind,mimetype,seconds,file_size,encode(data,\'base64\') AS b64,message_json,chat,ts FROM wa_media WHERE id=$1 ORDER BY ts DESC LIMIT 1', [mid]);
       }
       if (!r.rows.length) throw new Error('לא נמצאה מדיה להודעה זו (ייתכן שהתקבלה לפני השדרוג).');
       const row = r.rows[0];
+      if (!row.b64 && row.message_json) {
+        // On-demand fetch: nothing was stored, so ask WhatsApp for the file now.
+        if (!isConnected) throw new Error('וואטסאפ לא מחובר כרגע, ולכן אי אפשר להוריד את הקובץ.');
+        const rebuilt = { key: { id: mid, remoteJid: row.chat }, message: JSON.parse(row.message_json, BufferJSON.reviver) };
+        const buf = await downloadMediaMessage(rebuilt, 'buffer', {}, { reuploadRequest: sock.updateMediaMessage });
+        if (!buf || !buf.length) throw new Error('וואטסאפ לא החזיר את הקובץ (ייתכן שפג תוקף הקישור).');
+        row.b64 = buf.toString('base64');
+        row.file_size = buf.length;
+        bandwidth?.note('media_export', buf.length);
+      }
       bandwidth?.note('media_export', typeof row.b64 === 'string' ? row.b64.length : 0);
       return { content: [{ type: 'text', text: JSON.stringify({ kind: row.media_kind, mimetype: row.mimetype, seconds: row.seconds, size: row.file_size, ts: row.ts, base64: row.b64 }) }] };
     }

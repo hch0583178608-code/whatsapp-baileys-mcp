@@ -650,7 +650,9 @@ app.get('/qr', async (req, res) => {
   const pairCode = String(process.env.PAIR_CODE || '').trim();
   const allowed = tokenMatches(bearer) || tokenMatches(queryToken) || (pairCode && code === pairCode);
   if (!allowed) {
-    return res.status(401).send(`
+    // 200 on purpose: a keepalive ping may hit this path, and a gate page is not an
+    // error. The QR itself is still never shown without the code.
+    return res.status(200).send(`
       <html><head><meta charset="utf-8"></head>
       <body style="text-align:center;padding:40px;font-family:sans-serif;">
         <h2>נדרש קוד צימוד</h2>

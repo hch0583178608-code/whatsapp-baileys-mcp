@@ -1114,11 +1114,17 @@ async function handleMcpGet(req, res) {
 app.post('/mcp', mcpAuth, handleMcpPost);
 app.get('/mcp', mcpAuth, handleMcpGet);
 app.post('/', mcpAuth, handleMcpPost);
-app.get('/', mcpAuth, (req, res) => {
+// Public liveness probe. The keepalive ping must not need a token, and it returns
+// nothing but a fixed word, so it gives nothing away.
+app.get('/healthz', (req, res) => {
+  res.status(200).type('text/plain').send('ok');
+});
+
+app.get('/', (req, res) => {
   if (req.headers.accept?.includes('text/event-stream')) {
-    return handleMcpGet(req, res);
+    return mcpAuth(req, res, () => handleMcpGet(req, res));
   }
-  res.redirect('/qr');
+  res.status(200).type('text/plain').send('ok');
 });
 
 app.post('/mcp/messages', mcpAuth, async (req, res) => {

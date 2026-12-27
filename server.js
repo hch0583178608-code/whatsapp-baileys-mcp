@@ -6,6 +6,7 @@ import makeWASocketImport, { DisconnectReason, useMultiFileAuthState, fetchLates
 import pg from 'pg';
 import { Boom } from '@hapi/boom';
 import pino from 'pino';
+import QRCode from 'qrcode';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { SSEServerTransport } from '@modelcontextprotocol/sdk/server/sse.js';
@@ -170,6 +171,10 @@ async function dbInit() {
 // הורדת מדיה נכנסת (הודעה קולית, תמונה, סרטון, מסמך) ושמירתה במסד
 async function dbSaveMedia(msg) {
   if (!pool) return;
+  // Quota saver (Dec 27 2026): media bytes are no longer written to the database by default.
+  // They were the main cause of the Neon 5 GB transfer limit and the Render bandwidth overage.
+  // Set BRIDGE_STORE_MEDIA=1 to restore the old behaviour.
+  if (process.env.BRIDGE_STORE_MEDIA !== '1') return;
   try {
     const m = unwrapMessage(msg.message);
     if (!m) return;
@@ -563,7 +568,7 @@ async function connectToWhatsApp() {
       logger: pino({ level: 'warn' }),
       printQRInTerminal: false,
       auth: state,
-      syncFullHistory: true,
+      syncFullHistory: false,
       markOnlineOnConnect: false,
     });
 
@@ -620,21 +625,44 @@ async function connectToWhatsApp() {
 
 connectToWhatsApp();
 
-app.get('/qr', (req, res) => {
+app.get('/qr', async (req, res) => {
+  // Pairing page. The QR is the key to the account, so it is served only to a caller
+  // that presents the bridge token or the short pairing code from PAIR_CODE.
+  const code = String(req.query.code || '').trim();
+  const header = String(req.headers.authorization || '');
+  const bearer = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
+  const queryToken = String(req.query.token || '').trim();
+  const pairCode = String(process.env.PAIR_CODE || '').trim();
+  const allowed = tokenMatches(bearer) || tokenMatches(queryToken) || (pairCode && code === pairCode);
+  if (!allowed) {
+    return res.status(401).send(`
+      <html><head><meta charset="utf-8"></head>
+      <body style="text-align:center;padding:40px;font-family:sans-serif;">
+        <h2>נדרש קוד צימוד</h2>
+        <p>פתח את הקישור עם הקוד שקיבלת.</p>
+      </body></html>`);
+  }
   if (isConnected) {
     res.send('<h1 style="color:green;text-align:center;font-family:sans-serif;">וואטסאפ מחובר בהצלחה! 🎉</h1>');
   } else if (qrCodeText) {
-    const qrUrl = `https://api.qrserver.com/v1/create-qr-code/?size=350x350&data=${encodeURIComponent(qrCodeText)}`;
+    let dataUrl;
+    try {
+      // Rendered on this server. The pairing code is never sent to an outside service.
+      dataUrl = await QRCode.toDataURL(qrCodeText, { width: 350, margin: 1, errorCorrectionLevel: 'M' });
+    } catch (e) {
+      return res.status(500).send('QR render failed');
+    }
     res.send(`
-      <html><head><meta http-equiv="refresh" content="15"></head>
-      <body style="text-align:center;padding:30px;font-family:sans-serif;">
+      <html><head><meta charset="utf-8"><meta http-equiv="refresh" content="15"></head>
+      <body style="text-align:center;padding:30px;font-family:sans-serif;direction:rtl;">
         <h2>סרוק את הקוד עם וואטסאפ</h2>
-        <img src="${qrUrl}" style="border:4px solid #25D366;border-radius:10px;padding:10px;" />
+        <p>וואטסאפ ← מכשירים מקושרים ← קישור מכשיר</p>
+        <img src="${dataUrl}" style="border:4px solid #25D366;border-radius:10px;padding:10px;" />
       </body></html>
     `);
   } else {
     res.send(`
-      <html><head><meta http-equiv="refresh" content="3"></head>
+      <html><head><meta charset="utf-8"><meta http-equiv="refresh" content="3"></head>
       <body style="text-align:center;padding:30px;font-family:sans-serif;">
         <h2>טוען...</h2>
         ${lastErrorMsg ? `<p style="color:#b00;direction:ltr;">${lastErrorMsg}</p>` : ''}

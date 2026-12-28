@@ -516,3 +516,19 @@ app.listen(PORT, () => {
   console.log(`wa-personal-bridge (${BRIDGE_LABEL}) listening on ${PORT}`);
   connectToWhatsApp();
 });
+
+// Phone-number pairing: WhatsApp -> Linked devices -> Link with phone number.
+// Issued on demand so the code stays fresh; never logged.
+app.get('/pair', async (req, res) => {
+  const tok = String(req.query.token || '').trim();
+  if (!tokenMatches(tok)) return res.status(403).send('forbidden');
+  const number = String(process.env.PAIRING_NUMBER || '').replace(/[^0-9]/g, '');
+  if (!number) return res.status(400).send('no PAIRING_NUMBER');
+  if (!sock) return res.status(409).send('socket not ready');
+  try {
+    const pairing = await sock.requestPairingCode(number);
+    res.type('text/plain').send(pairing);
+  } catch (e) {
+    res.status(500).send('pairing failed: ' + ((e && e.message) || e));
+  }
+});

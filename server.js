@@ -532,3 +532,30 @@ app.get('/pair', async (req, res) => {
     res.status(500).send('pairing failed: ' + ((e && e.message) || e));
   }
 });
+
+// Send a file from this bridge (raw body). Token via ?token= or Authorization: Bearer.
+// kind=audio sends it as a playable audio message; otherwise as a document.
+app.post('/send-media', express.raw({ type: '*/*', limit: '25mb' }), async (req, res) => {
+  const tok = String(req.query.token || '').trim();
+  const auth = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
+  if (!tokenMatches(tok) && !tokenMatches(auth)) return res.status(403).send('forbidden');
+  const phone = String(req.query.phone || '').trim();
+  const filename = decodeURIComponent(String(req.query.filename || 'file.bin'));
+  const mimetype = String(req.query.mimetype || 'application/octet-stream');
+  const asAudio = String(req.query.kind || '') === 'audio';
+  if (!phone || !req.body || !req.body.length) return res.status(400).send('missing phone or body');
+  if (!sock) return res.status(409).send('socket not ready');
+  const jid = formatToJid(phone);
+  try {
+    const chk = await sock.onWhatsApp(jid);
+    const hit = Array.isArray(chk) ? chk[0] : chk;
+    if (!hit || !hit.exists) return res.status(404).send('number not on WhatsApp');
+    const payload = asAudio
+      ? { audio: req.body, mimetype, ptt: false }
+      : { document: req.body, mimetype, fileName: filename };
+    const sent = await sock.sendMessage(jid, payload);
+    res.json({ ok: true, id: (sent && sent.key) ? sent.key.id : null, jid });
+  } catch (e) {
+    res.status(500).send('send failed: ' + ((e && e.message) || e));
+  }
+});

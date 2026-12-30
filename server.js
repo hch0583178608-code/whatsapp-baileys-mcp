@@ -295,6 +295,9 @@ async function connectToWhatsApp() {
     if (pool) {
       if (global.__credsTimer) clearInterval(global.__credsTimer);
       global.__credsTimer = setInterval(() => {
+        // Only persist a session that actually registered. Saving unregistered creds
+        // makes the next boot look "logged in" and every reconnect fails with 401.
+        if (!isConnected) return;
         Promise.resolve(saveCreds()).catch((e) => console.error('saveCreds failed:', e?.message || e));
       }, 60000);
     }

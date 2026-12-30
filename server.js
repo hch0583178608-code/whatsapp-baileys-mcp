@@ -74,6 +74,21 @@ let lastErrorMsg = '';
 let lastConnectedAt = null;
 let pool = null;
 const memoryMessages = [];
+// Recent messages kept only for decrypt-retry (getMessage). Bounded, never persisted.
+const recentMessages = new Map();
+const msgRetryCounterCache = new Map();
+function rememberMessage(msg) {
+  try {
+    const key = msg && msg.key;
+    if (!key || !key.id) return;
+    const id = key.id;
+    recentMessages.set(id, msg);
+    if (recentMessages.size > 500) {
+      const first = recentMessages.keys().next().value;
+      recentMessages.delete(first);
+    }
+  } catch (e) { /* ignore */ }
+}
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -234,6 +249,14 @@ async function connectToWhatsApp() {
       syncFullHistory: false,        // no history pull (the history event is ignored below)
       markOnlineOnConnect: false,
       emitOwnEvents: false,
+      // Decrypt-retry support: lets WhatsApp re-send a message we failed to open.
+      msgRetryCounterCache: {
+        get: (k) => msgRetryCounterCache.get(k),
+        set: (k, v) => msgRetryCounterCache.set(k, v),
+        del: (k) => msgRetryCounterCache.delete(k),
+      },
+      getMessage: async (key) => (key && key.id ? recentMessages.get(key.id) : undefined),
+      shouldIgnoreJid: (jid) => typeof jid === 'string' && jid === 'status@broadcast',
     });
 
     sock.ev.on('connection.update', (update) => {
@@ -272,6 +295,7 @@ async function connectToWhatsApp() {
     sock.ev.on('messages.upsert', async ({ messages, type }) => {
       for (const msg of messages || []) {
         try {
+          rememberMessage(msg);
           const chat = msg.key.remoteJid;
           if (!chat) continue;
           await storeMessage({

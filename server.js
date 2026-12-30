@@ -274,14 +274,14 @@ async function connectToWhatsApp() {
         isConnected = false;
         qrCodeText = '';
         if (statusCode === DisconnectReason.loggedOut) {
-          if (pool) {
-            pool.query('DELETE FROM pwa_auth').catch(() => {});
-          } else {
-            fs.rmSync('auth_info_baileys', { recursive: true, force: true });
-          }
+          // Do NOT wipe the stored session automatically: a transient 401 right after a
+          // fresh pairing used to delete the brand-new credentials. If the device really
+          // was removed, the reconnect will simply show a pairing QR again.
+          console.error('Logged out (401). Keeping stored credentials; will retry.');
         }
         setTimeout(() => connectToWhatsApp(), 3000);
       } else if (connection === 'open') {
+        Promise.resolve(saveCreds()).catch((e) => console.error('saveCreds on open failed:', e?.message || e));
         isConnected = true;
         lastConnectedAt = new Date().toISOString();
         qrCodeText = '';
@@ -291,6 +291,13 @@ async function connectToWhatsApp() {
     });
 
     sock.ev.on('creds.update', saveCreds);
+    // Persist the session periodically so a restart or spin-down never loses the link.
+    if (pool) {
+      if (global.__credsTimer) clearInterval(global.__credsTimer);
+      global.__credsTimer = setInterval(() => {
+        Promise.resolve(saveCreds()).catch((e) => console.error('saveCreds failed:', e?.message || e));
+      }, 60000);
+    }
 
     sock.ev.on('messages.upsert', async ({ messages, type }) => {
       for (const msg of messages || []) {

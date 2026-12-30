@@ -550,9 +550,12 @@ app.post('/send-media', express.raw({ type: '*/*', limit: '25mb' }), async (req,
     const chk = await sock.onWhatsApp(jid);
     const hit = Array.isArray(chk) ? chk[0] : chk;
     if (!hit || !hit.exists) return res.status(404).send('number not on WhatsApp');
+    const isImage = /^image\//i.test(mimetype);
     const payload = asAudio
       ? { audio: req.body, mimetype, ptt: false }
-      : { document: req.body, mimetype, fileName: filename };
+      : isImage
+        ? { image: req.body, mimetype, fileName: filename }
+        : { document: req.body, mimetype, fileName: filename };
     const sent = await sock.sendMessage(jid, payload);
     res.json({ ok: true, id: (sent && sent.key) ? sent.key.id : null, jid });
   } catch (e) {
